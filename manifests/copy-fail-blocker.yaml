@@ -28,7 +28,7 @@ spec:
         - operator: Exists
       containers:
         - name: blocker
-          image: "ghcr.io/cozystack/copy-fail-blocker:v0.3.0@sha256:5b07013d4c1e2358c91ec04da0c3ae65831423b56d18d98faf222411c97ae38d"
+          image: "ghcr.io/cozystack/copy-fail-blocker:v0.3.0@sha256:dc6abb805af9b2d61f555be939c6fe4200c42952a475c060566cb3a81f1e8091"
           imagePullPolicy: IfNotPresent
           securityContext:
             privileged: true
