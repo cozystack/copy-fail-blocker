@@ -45,7 +45,7 @@ func main() {
 		}
 	}()
 
-	log.Println("BPF-LSM hook attached on socket_create; AF_ALG and AF_RXRPC denied with EPERM")
+	log.Println("BPF-LSM hook attached on socket_create; denying AF_ALG (38) and AF_RXRPC (33) with EPERM")
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)

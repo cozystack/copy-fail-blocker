@@ -29,22 +29,24 @@ of `sk_buff` — `xfrm-ESP Page-Cache Write` and `RxRPC Page-Cache Write`. The
 RxRPC variant performs an in-place `pcbc(fcrypt)` decrypt on a `splice()`-pinned
 page-cache page inside `rxkad_verify_packet_1()` and reaches root without
 needing user namespace creation, which makes it the more universally
-exploitable half of the chain on hardened distributions. As of disclosure
-no upstream patch is shipped (the embargo was broken before distros could
-backport).
+exploitable half of the chain on hardened distributions. The xfrm-ESP fix
+landed in `netdev` as `f4c50a4034e6` (2026-05-07); distros are still
+backporting at the time of writing, and RxRPC has no public fix yet — see
+the [upstream write-up](https://github.com/V4bel/dirtyfrag/blob/main/assets/write-up.md)
+for the disclosure timeline.
 
 Both exploits depend on opening a socket in the affected family. Until the
 kernel fixes land in your distribution, the attack surface can be removed
 by preventing userspace from ever creating `AF_ALG` or `AF_RXRPC` sockets.
 Compared to alternatives:
 
-| Mitigation                                                    | Coverage                | Reboot? | Persists? |
-| ------------------------------------------------------------- | ----------------------- | ------- | --------- |
-| `module_blacklist=algif_aead,rxrpc` (kernel arg)              | host-wide               | yes     | yes       |
-| `/etc/modprobe.d/*.conf` blacklist + `rmmod`                  | host-wide               | no      | yes       |
-| Custom kernel without `CRYPTO_USER_API_AEAD` / `AF_RXRPC`     | host-wide               | yes     | yes       |
-| Per-pod custom seccomp profile                                | only labelled workloads | no      | yes       |
-| **copy-fail-blocker (this project)**                          | **host-wide**           | **no**  | while DS runs |
+| Mitigation                                                                | Coverage                | Reboot? | Persists? |
+| ------------------------------------------------------------------------- | ----------------------- | ------- | --------- |
+| `module_blacklist=af_alg,rxrpc` (kernel cmdline; family handlers, not just algif_aead) | host-wide               | yes     | yes       |
+| `/etc/modprobe.d/*.conf` blacklist on `af_alg`/`rxrpc` + `rmmod`          | host-wide               | no      | yes       |
+| Custom kernel without `CRYPTO_USER_API` / `AF_RXRPC`                      | host-wide               | yes     | yes       |
+| Per-pod custom seccomp profile                                            | only labelled workloads | no      | yes       |
+| **copy-fail-blocker (this project)**                                      | **host-wide**           | **no**  | while DS runs |
 
 This project is the no-reboot option. Run it cluster-wide, then plan the
 permanent kernel fixes on your normal patch cadence.
@@ -89,7 +91,7 @@ both enabled by default since v1.10.
 ### kubectl
 
 ```sh
-kubectl apply -f https://raw.githubusercontent.com/cozystack/copy-fail-blocker/v0.2.1/manifests/copy-fail-blocker.yaml
+kubectl apply -f https://raw.githubusercontent.com/cozystack/copy-fail-blocker/v0.3.0/manifests/copy-fail-blocker.yaml
 ```
 
 For the latest commit on `main` (may include unreleased changes):
@@ -104,7 +106,7 @@ The chart is not published as an OCI artifact (the registry path is shared
 with the container image). Install from a tagged checkout:
 
 ```sh
-git clone --branch v0.2.1 https://github.com/cozystack/copy-fail-blocker
+git clone --branch v0.3.0 https://github.com/cozystack/copy-fail-blocker
 cd copy-fail-blocker
 helm upgrade --install copy-fail-blocker charts/copy-fail-blocker \
   --namespace kube-system
@@ -129,27 +131,39 @@ From any pod on a covered node:
 
 ```sh
 python3 -c '
-import socket
-for name, family in [("AF_ALG", 38), ("AF_RXRPC", 33)]:
+import errno, socket
+# AF_RXRPC only supports SOCK_DGRAM (rxrpc_create returns -ESOCKTNOSUPPORT
+# for any other type); AF_ALG uses SOCK_SEQPACKET. Match each family with
+# the correct type so we can prove the LSM hook fires before type
+# validation rather than coincidentally aligning with -ESOCKTNOSUPPORT.
+for name, family, stype in [("AF_ALG",   38, socket.SOCK_SEQPACKET),
+                            ("AF_RXRPC", 33, socket.SOCK_DGRAM)]:
     try:
-        socket.socket(family, socket.SOCK_SEQPACKET, 0)
+        socket.socket(family, stype, 0)
         print(f"FAIL: {name} socket created")
     except OSError as e:
-        print(f"OK ({name}):", e)'
+        if e.errno == errno.EPERM:
+            print(f"OK ({name}): blocked with EPERM")
+        else:
+            print(f"FAIL: {name} got {e.errno} ({e.strerror}), expected EPERM")'
 ```
 
 Expected output:
 
 ```
-OK (AF_ALG): [Errno 1] Operation not permitted
-OK (AF_RXRPC): [Errno 1] Operation not permitted
+OK (AF_ALG): blocked with EPERM
+OK (AF_RXRPC): blocked with EPERM
 ```
+
+Any other errno (e.g. `ESOCKTNOSUPPORT` 94, `EAFNOSUPPORT` 97) means the
+hook is not active on that node — investigate before assuming you are
+covered.
 
 ## Build
 
 ```sh
 make image                                       # docker buildx build + push
-make image REGISTRY=ghcr.io/myorg TAG=v0.2.1     # custom tag
+make image REGISTRY=ghcr.io/myorg TAG=v0.3.0     # custom tag
 make image PUSH=0 LOAD=1                         # build locally without pushing
 ```
 
