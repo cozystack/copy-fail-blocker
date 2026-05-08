@@ -2,8 +2,8 @@ apiVersion: v2
 name: copy-fail-blocker
 description: BPF-LSM hook denying AF_ALG and AF_RXRPC socket creation (Copy Fail / Dirty Frag mitigation)
 type: application
-version: 0.2.1
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "0.3.0"
 home: https://github.com/cozystack/copy-fail-blocker
 sources:
   - https://github.com/cozystack/copy-fail-blocker
