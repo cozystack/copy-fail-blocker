@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // copy-fail-blocker loads a single BPF-LSM hook on socket_create that
-// returns -EPERM whenever AF_ALG sockets are requested. This neutralizes
-// the attack surface for CVE-2026-31431 ("Copy Fail") and any future
-// vulnerability that depends on userspace access to algif_* kernel
-// crypto API submodules.
+// returns -EPERM whenever AF_ALG or AF_RXRPC sockets are requested. This
+// neutralizes the attack surface for CVE-2026-31431 ("Copy Fail") and the
+// RxRPC variant of "Dirty Frag", both of which depend on userspace access
+// to a kernel-side in-place crypto path reachable via these socket
+// families.
 
 package main
 
@@ -34,7 +35,7 @@ func main() {
 	}
 	defer objs.Close()
 
-	lnk, err := link.AttachLSM(link.LSMOptions{Program: objs.BlockAfAlg})
+	lnk, err := link.AttachLSM(link.LSMOptions{Program: objs.BlockSocketFamily})
 	if err != nil {
 		log.Fatalf("attach LSM hook: %v", err)
 	}
@@ -44,7 +45,7 @@ func main() {
 		}
 	}()
 
-	log.Println("BPF-LSM hook attached on socket_create; AF_ALG denied with EPERM")
+	log.Println("BPF-LSM hook attached on socket_create; AF_ALG and AF_RXRPC denied with EPERM")
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
