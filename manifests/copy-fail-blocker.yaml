@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/name: copy-fail-blocker
     app.kubernetes.io/instance: copy-fail-blocker
     app.kubernetes.io/managed-by: Helm
-    helm.sh/chart: copy-fail-blocker-0.2.1
+    helm.sh/chart: copy-fail-blocker-0.3.0
 spec:
   selector:
     matchLabels:
@@ -28,7 +28,7 @@ spec:
         - operator: Exists
       containers:
         - name: blocker
-          image: "ghcr.io/cozystack/copy-fail-blocker:v0.2.0@sha256:64706bb9fff42ffaedab855163bd9edd0bc566798503ad92b4eb1e52f78cabdf"
+          image: "ghcr.io/cozystack/copy-fail-blocker:v0.3.0@sha256:dc6abb805af9b2d61f555be939c6fe4200c42952a475c060566cb3a81f1e8091"
           imagePullPolicy: IfNotPresent
           securityContext:
             privileged: true
