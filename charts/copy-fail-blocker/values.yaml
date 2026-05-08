@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/cozystack/copy-fail-blocker
-  tag: v0.3.0
+  tag: v0.3.0@sha256:5b07013d4c1e2358c91ec04da0c3ae65831423b56d18d98faf222411c97ae38d
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 priorityClassName: system-node-critical
