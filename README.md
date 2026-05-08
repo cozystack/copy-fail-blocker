@@ -7,9 +7,11 @@ access to a kernel-side in-place crypto path reachable via the `AF_ALG` or
 `AF_RXRPC` socket families.
 
 A small DaemonSet attaches a single BPF-LSM program to the `socket_create`
-hook on every node. The program returns `-EPERM` for any `socket(AF_ALG, ...)`
-or `socket(AF_RXRPC, ...)` call, regardless of process capabilities,
-namespace, or seccomp profile.
+hook on every node. The program returns `-EPERM` for any **userspace**
+`socket(AF_ALG, ...)` or `socket(AF_RXRPC, ...)` call, regardless of
+process capabilities, namespace, or seccomp profile. Kernel-internal
+`sock_create_kern()` callers (e.g. `fs/afs`, the IPsec stack) are
+allowed through, so legitimate in-kernel users keep working.
 
 Tested on Talos Linux (which ships with `CONFIG_BPF_LSM=y` and `bpf` in the
 default LSM stack since v1.10), works on any distribution with the same
@@ -40,13 +42,13 @@ kernel fixes land in your distribution, the attack surface can be removed
 by preventing userspace from ever creating `AF_ALG` or `AF_RXRPC` sockets.
 Compared to alternatives:
 
-| Mitigation                                                                | Coverage                | Reboot? | Persists? |
-| ------------------------------------------------------------------------- | ----------------------- | ------- | --------- |
-| `module_blacklist=af_alg,rxrpc` (kernel cmdline; family handlers, not just algif_aead) | host-wide               | yes     | yes       |
-| `/etc/modprobe.d/*.conf` blacklist on `af_alg`/`rxrpc` + `rmmod`          | host-wide               | no      | yes       |
-| Custom kernel without `CRYPTO_USER_API` / `AF_RXRPC`                      | host-wide               | yes     | yes       |
-| Per-pod custom seccomp profile                                            | only labelled workloads | no      | yes       |
-| **copy-fail-blocker (this project)**                                      | **host-wide**           | **no**  | while DS runs |
+| Mitigation                                                                                | Coverage                | Reboot? | Persists? |
+| ----------------------------------------------------------------------------------------- | ----------------------- | ------- | --------- |
+| Kernel cmdline `module_blacklist=af_alg,rxrpc` (family handlers, not just `algif_aead`)   | host-wide               | yes     | yes       |
+| `/etc/modprobe.d/*.conf` with `install af_alg /bin/false` + `install rxrpc /bin/false` and `rmmod` of already-loaded modules (matches the upstream Dirty Frag guidance — note that plain `blacklist` does **not** stop in-kernel `request_module()` autoload, only `install … /bin/false` does) | host-wide               | no      | yes (while file is present) |
+| Custom kernel without `CRYPTO_USER_API` / `AF_RXRPC`                                      | host-wide               | yes     | yes       |
+| Per-pod custom seccomp profile                                                            | only labelled workloads | no      | yes       |
+| **copy-fail-blocker (this project)**                                                      | **host-wide userspace** | **no**  | while DS runs |
 
 This project is the no-reboot option. Run it cluster-wide, then plan the
 permanent kernel fixes on your normal patch cadence.
@@ -55,11 +57,11 @@ permanent kernel fixes on your normal patch cadence.
 > half of Dirty Frag is not closed by this DaemonSet — it is triggered via
 > XFRM netlink + `UDP_ENCAP_ESPINUDP`, not via a dedicated socket family,
 > and a clean BPF-LSM filter for it would either break legitimate IPsec on
-> the host or require user-namespace-aware logic. See
-> [issues](https://github.com/cozystack/copy-fail-blocker/issues) for the
-> tracking discussion. On hardened distributions that block unprivileged
-> user namespaces (e.g. Ubuntu's default AppArmor policy), the ESP variant
-> is unreachable in the first place and the RxRPC block here is sufficient.
+> the host or require user-namespace-aware logic. Not currently tracked
+> here — contributions welcome. On hardened distributions that block
+> unprivileged user namespaces (e.g. Ubuntu's default AppArmor policy),
+> the ESP variant is unreachable in the first place and the RxRPC block
+> here is sufficient.
 
 ## How it works
 
@@ -72,7 +74,8 @@ int BPF_PROG(block_socket_family, int family, int type, int protocol,
 {
     if (ret)
         return ret;
-    if (family == AF_ALG || family == AF_RXRPC)   // 38, 33
+    /* kern != 0 means sock_create_kern() — let in-kernel callers through. */
+    if (!kern && (family == AF_ALG || family == AF_RXRPC))   // 38, 33
         return -EPERM;
     return 0;
 }
@@ -132,10 +135,13 @@ From any pod on a covered node:
 ```sh
 python3 -c '
 import errno, socket
-# AF_RXRPC only supports SOCK_DGRAM (rxrpc_create returns -ESOCKTNOSUPPORT
-# for any other type); AF_ALG uses SOCK_SEQPACKET. Match each family with
-# the correct type so we can prove the LSM hook fires before type
-# validation rather than coincidentally aligning with -ESOCKTNOSUPPORT.
+# Pass each family with a type the family-specific create() actually
+# supports (AF_ALG → SOCK_SEQPACKET, AF_RXRPC → SOCK_DGRAM) so that on
+# a node WITHOUT this hook the call would either succeed (FAIL: socket
+# created) or fail with a non-EPERM errno — both surface as FAIL below.
+# With the hook active, security_socket_create() returns -EPERM before
+# pf->create() runs, so the type does not matter; we still pass the
+# correct one to keep the FAIL diagnostic unambiguous.
 for name, family, stype in [("AF_ALG",   38, socket.SOCK_SEQPACKET),
                             ("AF_RXRPC", 33, socket.SOCK_DGRAM)]:
     try:
@@ -181,7 +187,7 @@ host needs only `docker buildx`, `helm`, `yq` (mikefarah), `kubectl`, and
 | Key                   | Default                              | Notes                                  |
 | --------------------- | ------------------------------------ | -------------------------------------- |
 | `image.repository`    | `ghcr.io/cozystack/copy-fail-blocker`| Auto-updated by `make image`           |
-| `image.tag`           | `v0.1.0@sha256:...`                  | Pinned by digest                       |
+| `image.tag`           | `vX.Y.Z@sha256:...`                  | Pinned by digest, current value in `values.yaml` |
 | `priorityClassName`   | `system-node-critical`               | Ensures the daemon survives evictions  |
 | `tolerations`         | `[{operator: Exists}]`               | Runs on every node, including tainted  |
 | `resources.requests`  | `5m CPU / 16Mi memory`               | Idle footprint after attach            |
@@ -189,9 +195,10 @@ host needs only `docker buildx`, `helm`, `yq` (mikefarah), `kubectl`, and
 ## Limitations
 
 - **The hook lives only while the pod runs.** On pod restart there is a
-  short window (seconds) where `AF_ALG` is reachable again. For most
-  threat models this is acceptable; if not, consider pinning the BPF link
-  to bpffs (not implemented here — see [issues](https://github.com/cozystack/copy-fail-blocker/issues)).
+  short window (seconds) where userspace `AF_ALG` and `AF_RXRPC` are
+  reachable again. For most threat models this is acceptable; if not,
+  consider pinning the BPF link to bpffs (not currently implemented —
+  contributions welcome).
 - **Anyone with `CAP_BPF` and `CAP_SYS_ADMIN`** on the host can detach the
   hook. This is not a substitute for cluster-wide privilege restrictions.
 - **Does not block `algif_skcipher` / `algif_hash` / etc.** The program
@@ -202,10 +209,14 @@ host needs only `docker buildx`, `helm`, `yq` (mikefarah), `kubectl`, and
   socket.** Existing sockets keep working until closed.
 - **Does not cover the ESP variant of Dirty Frag.** That path is reached
   through XFRM netlink and `UDP_ENCAP_ESPINUDP`, not via a dedicated socket
-  family. See the note in [Why](#why).
-- **`AF_RXRPC` is rejected unconditionally.** RxRPC is the AFS network
-  protocol; if you actually run an OpenAFS / kAFS client on these nodes,
-  do not deploy this DaemonSet there.
+  family — not currently tracked, contributions welcome. See the note in
+  [Why](#why).
+- **Userspace `AF_RXRPC` clients are blocked.** RxRPC is the AFS network
+  protocol. The `!kern` guard means the in-tree `fs/afs` (kAFS) module
+  keeps working since it opens its sockets via `sock_create_kern()`.
+  Userspace AFS tooling (e.g. OpenAFS userspace daemons) that opens an
+  `AF_RXRPC` socket directly via `socket(2)` will be denied — do not
+  deploy this DaemonSet on nodes running such tooling.
 
 ## License
 
