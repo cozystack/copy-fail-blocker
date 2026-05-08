@@ -1,12 +1,15 @@
 # copy-fail-blocker
 
 BPF-LSM mitigation for [CVE-2026-31431](https://copy.fail/) ("Copy Fail") and
-similar privilege-escalation vulnerabilities that depend on userspace access
-to the Linux kernel crypto API (`AF_ALG` / `algif_*`).
+the RxRPC variant of [Dirty Frag](https://github.com/V4bel/dirtyfrag), and
+for similar privilege-escalation vulnerabilities that depend on userspace
+access to a kernel-side in-place crypto path reachable via the `AF_ALG` or
+`AF_RXRPC` socket families.
 
 A small DaemonSet attaches a single BPF-LSM program to the `socket_create`
 hook on every node. The program returns `-EPERM` for any `socket(AF_ALG, ...)`
-call, regardless of process capabilities, namespace, or seccomp profile.
+or `socket(AF_RXRPC, ...)` call, regardless of process capabilities,
+namespace, or seccomp profile.
 
 Tested on Talos Linux (which ships with `CONFIG_BPF_LSM=y` and `bpf` in the
 default LSM stack since v1.10), works on any distribution with the same
@@ -14,38 +17,60 @@ kernel configuration.
 
 ## Why
 
-CVE-2026-31431 is a logic flaw in `algif_aead` that lets an unprivileged
-local user perform a 4-byte page-cache write to any setuid binary, achieving
-root with a 732-byte Python script. The exploit needs nothing but
-`AF_ALG` + `splice()`, both of which are reachable from any unprivileged
-process by default.
+**Copy Fail** (CVE-2026-31431) is a logic flaw in `algif_aead` that lets an
+unprivileged local user perform a 4-byte page-cache write to any setuid
+binary, achieving root with a 732-byte Python script. The exploit needs
+nothing but `AF_ALG` + `splice()`, both of which are reachable from any
+unprivileged process by default. The mainline fix is `a664bf3d603d`.
 
-The proper fix is a kernel patch (mainline `a664bf3d603d`). Until that lands
-in your distribution, the attack surface can be removed by preventing
-userspace from ever opening an `AF_ALG` socket. Compared to alternatives:
+**Dirty Frag** is a follow-up vulnerability class disclosed in May 2026 by
+the same research line. It chains two bugs that "dirty" the `frag` member
+of `sk_buff` — `xfrm-ESP Page-Cache Write` and `RxRPC Page-Cache Write`. The
+RxRPC variant performs an in-place `pcbc(fcrypt)` decrypt on a `splice()`-pinned
+page-cache page inside `rxkad_verify_packet_1()` and reaches root without
+needing user namespace creation, which makes it the more universally
+exploitable half of the chain on hardened distributions. As of disclosure
+no upstream patch is shipped (the embargo was broken before distros could
+backport).
 
-| Mitigation                                  | Coverage                | Reboot? | Persists? |
-| ------------------------------------------- | ----------------------- | ------- | --------- |
-| `module_blacklist=algif_aead` (kernel arg)  | host-wide               | yes     | yes       |
-| Custom kernel without `CRYPTO_USER_API_AEAD`| host-wide               | yes     | yes       |
-| Per-pod custom seccomp profile              | only labelled workloads | no      | yes       |
-| **copy-fail-blocker (this project)**        | **host-wide**           | **no**  | while DS runs |
+Both exploits depend on opening a socket in the affected family. Until the
+kernel fixes land in your distribution, the attack surface can be removed
+by preventing userspace from ever creating `AF_ALG` or `AF_RXRPC` sockets.
+Compared to alternatives:
+
+| Mitigation                                                    | Coverage                | Reboot? | Persists? |
+| ------------------------------------------------------------- | ----------------------- | ------- | --------- |
+| `module_blacklist=algif_aead,rxrpc` (kernel arg)              | host-wide               | yes     | yes       |
+| `/etc/modprobe.d/*.conf` blacklist + `rmmod`                  | host-wide               | no      | yes       |
+| Custom kernel without `CRYPTO_USER_API_AEAD` / `AF_RXRPC`     | host-wide               | yes     | yes       |
+| Per-pod custom seccomp profile                                | only labelled workloads | no      | yes       |
+| **copy-fail-blocker (this project)**                          | **host-wide**           | **no**  | while DS runs |
 
 This project is the no-reboot option. Run it cluster-wide, then plan the
-permanent kernel fix on your normal patch cadence.
+permanent kernel fixes on your normal patch cadence.
+
+> **Note on the ESP variant of Dirty Frag.** The `xfrm-ESP Page-Cache Write`
+> half of Dirty Frag is not closed by this DaemonSet — it is triggered via
+> XFRM netlink + `UDP_ENCAP_ESPINUDP`, not via a dedicated socket family,
+> and a clean BPF-LSM filter for it would either break legitimate IPsec on
+> the host or require user-namespace-aware logic. See
+> [issues](https://github.com/cozystack/copy-fail-blocker/issues) for the
+> tracking discussion. On hardened distributions that block unprivileged
+> user namespaces (e.g. Ubuntu's default AppArmor policy), the ESP variant
+> is unreachable in the first place and the RxRPC block here is sufficient.
 
 ## How it works
 
-`bpf/blocker.c` is a 15-line BPF-LSM program:
+`bpf/blocker.c` is a short BPF-LSM program:
 
 ```c
 SEC("lsm/socket_create")
-int BPF_PROG(block_af_alg, int family, int type, int protocol,
+int BPF_PROG(block_socket_family, int family, int type, int protocol,
              int kern, int ret)
 {
     if (ret)
         return ret;
-    if (family == AF_ALG)   // 38
+    if (family == AF_ALG || family == AF_RXRPC)   // 38, 33
         return -EPERM;
     return 0;
 }
@@ -105,17 +130,19 @@ From any pod on a covered node:
 ```sh
 python3 -c '
 import socket
-try:
-    socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET, 0)
-    print("FAIL: AF_ALG socket created")
-except OSError as e:
-    print("OK:", e)'
+for name, family in [("AF_ALG", 38), ("AF_RXRPC", 33)]:
+    try:
+        socket.socket(family, socket.SOCK_SEQPACKET, 0)
+        print(f"FAIL: {name} socket created")
+    except OSError as e:
+        print(f"OK ({name}):", e)'
 ```
 
 Expected output:
 
 ```
-OK: [Errno 1] Operation not permitted
+OK (AF_ALG): [Errno 1] Operation not permitted
+OK (AF_RXRPC): [Errno 1] Operation not permitted
 ```
 
 ## Build
@@ -157,8 +184,14 @@ host needs only `docker buildx`, `helm`, `yq` (mikefarah), `kubectl`, and
   rejects the entire `AF_ALG` family, but only `algif_aead` is currently
   known to be exploitable. If a future CVE needs a finer filter (e.g. hook
   `bind()` and inspect `salg_type`), this is straightforward to add.
-- **No effect on processes that already hold an open `AF_ALG` socket.**
-  Existing sockets keep working until closed.
+- **No effect on processes that already hold an open `AF_ALG` or `AF_RXRPC`
+  socket.** Existing sockets keep working until closed.
+- **Does not cover the ESP variant of Dirty Frag.** That path is reached
+  through XFRM netlink and `UDP_ENCAP_ESPINUDP`, not via a dedicated socket
+  family. See the note in [Why](#why).
+- **`AF_RXRPC` is rejected unconditionally.** RxRPC is the AFS network
+  protocol; if you actually run an OpenAFS / kAFS client on these nodes,
+  do not deploy this DaemonSet there.
 
 ## License
 
