@@ -12,19 +12,40 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 )
 
+const lsmListPath = "/sys/kernel/security/lsm"
+
+func verifyBPFLSMActive() error {
+	data, err := os.ReadFile(lsmListPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", lsmListPath, err)
+	}
+	for _, mod := range strings.Split(strings.TrimSpace(string(data)), ",") {
+		if mod == "bpf" {
+			return nil
+		}
+	}
+	return fmt.Errorf("bpf LSM is not active in %s (%q); add bpf to the kernel lsm= boot parameter", lsmListPath, strings.TrimSpace(string(data)))
+}
+
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -cc clang -go-package main blocker bpf/blocker.c -- -I/usr/include/bpf -I/usr/include/x86_64-linux-gnu -I/usr/include/aarch64-linux-gnu -I/usr/include
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
+	if err := verifyBPFLSMActive(); err != nil {
+		log.Fatalf("BPF-LSM preflight check failed: %v", err)
+	}
 
 	if err := rlimit.RemoveMemlock(); err != nil {
 		log.Fatalf("remove memlock: %v", err)
